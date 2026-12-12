@@ -818,8 +818,8 @@ void app_main() {
     bat.soc = 50;
     bat.charge_vol_limit = 52000;
     bat.discharge_vol_limit = 45000;
-    bat.max_chg_current = 200; // 20A
-    bat.max_dis_current = 200;
+    bat.max_chg_current = 0;
+    bat.max_dis_current = 0;
 
     bat.temp_cell_max_module = 0;
     bat.temp_cell_min_module = 0;
