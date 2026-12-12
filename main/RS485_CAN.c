@@ -85,6 +85,11 @@ static volatile bool s_need_ha_discovery = false;
 #define MCP_TXB0CTRL    0x30
 #define MCP_TXB0SIDH    0x31
 
+// Через сколько мс без свежих CAN-кадров данные батареи считаются устаревшими
+#define CAN_DATA_TIMEOUT_MS 5000
+// Ёмкость (Ач), если по токам её вычислить нельзя
+#define BAT_CAPACITY_FALLBACK_AH 50
+
 // --- СТРУКТУРЫ ДАННЫХ ---
 
 typedef struct {
@@ -138,6 +143,13 @@ spi_device_handle_t spi;
 
 static uint8_t *spi_tx_buf_dma;
 static uint8_t *spi_rx_buf_dma;
+
+// Свежесть CAN-данных (защищено batMutex)
+static TickType_t s_last_limits_tick = 0;     // последний кадр 0x351 (лимиты)
+static TickType_t s_last_telemetry_tick = 0;  // последний кадр 0x356 (U/I/T)
+static bool s_seen_limits = false;
+static bool s_seen_telemetry = false;
+static bool s_can_fresh_logged = false;
 
 // SOC/SOH с CAN: 0–100 (%) или 0–1000 (0.1%). В RS485 уходит один байт 0–100.
 static uint8_t scale_percent(uint16_t raw) {
@@ -226,6 +238,8 @@ void update_battery_from_can(const can_frame_t *frame) {
                 bat.max_chg_current  = (int16_t)((frame->data[3] << 8) | frame->data[2]);
                 bat.max_dis_current  = (int16_t)((frame->data[5] << 8) | frame->data[4]);
                 if (bat.discharge_vol_limit == 0) bat.discharge_vol_limit = 45000;
+                s_last_limits_tick = xTaskGetTickCount();
+                s_seen_limits = true;
                 break;
 
             case 0x355:
@@ -246,6 +260,8 @@ void update_battery_from_can(const can_frame_t *frame) {
                 bat.temp_cell_max = bat.temp_cell_avg;
                 bat.temp_cell_min = bat.temp_cell_avg;
                 bat.temp_bms_avg = bat.temp_cell_avg;
+                s_last_telemetry_tick = xTaskGetTickCount();
+                s_seen_telemetry = true;
                 break;
 
             case 0x35C:
@@ -256,6 +272,30 @@ void update_battery_from_can(const can_frame_t *frame) {
     }
 }
 
+
+// Копия состояния батареи. Возвращает true, если CAN-данные свежие.
+// Если данных ещё не было или они устарели (> CAN_DATA_TIMEOUT_MS), токи и флаги
+// обнуляются: инвертор не должен заряжать/разряжать по неактуальным лимитам.
+static bool battery_snapshot(BatteryState *out) {
+    bool fresh = false;
+    memset(out, 0, sizeof(*out));
+    if (xSemaphoreTake(batMutex, portMAX_DELAY) == pdTRUE) {
+        *out = bat;
+        TickType_t now = xTaskGetTickCount();
+        TickType_t timeout = pdMS_TO_TICKS(CAN_DATA_TIMEOUT_MS);
+        fresh = s_seen_limits && s_seen_telemetry &&
+                (TickType_t)(now - s_last_limits_tick) <= timeout &&
+                (TickType_t)(now - s_last_telemetry_tick) <= timeout;
+        xSemaphoreGive(batMutex);
+    }
+    if (!fresh) {
+        out->max_chg_current = 0;
+        out->max_dis_current = 0;
+        out->current = 0;
+        out->status = 0;
+    }
+    return fresh;
+}
 
 void mcp2515_read_and_process() {
     memset(spi_tx_buf_dma, 0, 15);
@@ -357,6 +397,15 @@ void task_can_bus(void *pvParameters) {
         if ((now - last_tx_time) >= tx_interval) {
             mcp2515_send_frame(0x305, keep_alive_data, 8);
             last_tx_time = now;
+
+            // Лог при смене состояния свежести CAN-данных
+            BatteryState tmp;
+            bool fresh = battery_snapshot(&tmp);
+            if (fresh != s_can_fresh_logged) {
+                s_can_fresh_logged = fresh;
+                if (fresh) ESP_LOGI(TAG_CAN, "CAN-данные батареи получены");
+                else ESP_LOGW(TAG_CAN, "CAN-данные батареи отсутствуют/устарели: лимиты тока = 0");
+            }
         }
 
         vTaskDelay(pdMS_TO_TICKS(10));
@@ -445,7 +494,7 @@ void get_response_61H(char* output_buffer, size_t buf_size, const BatteryState* 
     if (safe_dis_current > 0) {
         total_capacity = (uint16_t)(safe_dis_current / 5);
     } else {
-        total_capacity = 100;
+        total_capacity = BAT_CAPACITY_FALLBACK_AH;
     }
 
     uint16_t remain_capacity = (total_capacity * state->soc) / 100;
@@ -539,10 +588,7 @@ void task_rs485_proxy(void *pvParameters) {
                     continue;
                 }
 
-                if (xSemaphoreTake(batMutex, portMAX_DELAY) == pdTRUE) {
-                    memcpy(&local_bat, &bat, sizeof(BatteryState));
-                    xSemaphoreGive(batMutex);
-                }
+                battery_snapshot(&local_bat);
 
                 char cid2[3] = {rx_buf[7], rx_buf[8], '\0'};
                 int handled = 0;
@@ -758,10 +804,7 @@ void task_mqtt_publisher(void *pvParameters) {
         if ((now - last_pub) >= pdMS_TO_TICKS(5000)) {
             last_pub = now;
 
-            if (xSemaphoreTake(batMutex, portMAX_DELAY) == pdTRUE) {
-                memcpy(&local_bat, &bat, sizeof(BatteryState));
-                xSemaphoreGive(batMutex);
-            }
+            bool can_ok = battery_snapshot(&local_bat);
 
             snprintf(json_payload, sizeof(json_payload),
                 "{"
@@ -775,7 +818,8 @@ void task_mqtt_publisher(void *pvParameters) {
                 "\"lim_chg_v\":%.2f,"
                 "\"lim_dis_v\":%.2f,"
                 "\"max_chg_a\":%.1f,"
-                "\"max_dis_a\":%.1f"
+                "\"max_dis_a\":%.1f,"
+                "\"can_ok\":%d"
                 "}",
                 local_bat.voltage / 100.0,
                 -(local_bat.current / 10.0),
@@ -787,7 +831,8 @@ void task_mqtt_publisher(void *pvParameters) {
                 local_bat.charge_vol_limit / 1000.0,
                 local_bat.discharge_vol_limit / 1000.0,
                 local_bat.max_chg_current / 10.0,
-                abs(local_bat.max_dis_current) / 10.0
+                abs(local_bat.max_dis_current) / 10.0,
+                can_ok ? 1 : 0
             );
 
             esp_mqtt_client_publish(client, MQTT_TOPIC, json_payload, 0, 0, 0);
@@ -818,8 +863,10 @@ void app_main() {
     bat.soc = 50;
     bat.charge_vol_limit = 52000;
     bat.discharge_vol_limit = 45000;
+    // Безопасные значения до первого валидного CAN-кадра: токи 0
     bat.max_chg_current = 0;
     bat.max_dis_current = 0;
+    bat.status = 0;
 
     bat.temp_cell_max_module = 0;
     bat.temp_cell_min_module = 0;
