@@ -340,7 +340,7 @@ void mcp2515_read_and_process() {
     can_frame_t frame;
     frame.dlc = spi_rx_buf_dma[6] & 0x0F;
 
-    // Игнорируем короткие кадры без полных данных/данные из 0x35C всё-павно получаем нормально
+    // Игнорируем короткие кадры без полных данных/данные из 0x35C всё-равно получаем нормально
     if (frame.dlc < 6) {
         mcp2515_modify_reg(MCP_CANINTF, 0x01, 0x00);
         return;
