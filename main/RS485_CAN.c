@@ -17,6 +17,7 @@
 #include "nvs_flash.h"
 #include "mqtt_client.h"
 #include "esp_task_wdt.h"
+#include "esp_system.h"
 
 // --- ТЕГИ ЛОГИРОВАНИЯ ---
 static const char *TAG_CAN = "CAN_BUS";
@@ -41,6 +42,8 @@ static const char *TAG_MQTT = "MQTT_PUB";
 #define HA_DEVICE_DICT "\"device\":{\"identifiers\":[\"esp32_solar_bat\"],\"name\":\"Solar Battery\",\"manufacturer\":\"ESP32 Proxy\"}"
 
 static int s_retry_num = 0;
+static volatile bool s_sta_has_ip = false;
+static volatile bool s_mqtt_connected = false;
 static esp_timer_handle_t s_wifi_reconnect_timer;
 static volatile bool s_need_ha_discovery = false;
 
@@ -89,6 +92,11 @@ static volatile bool s_need_ha_discovery = false;
 #define CAN_DATA_TIMEOUT_MS 5000
 // Ёмкость (Ач), если по токам её вычислить нельзя
 #define BAT_CAPACITY_FALLBACK_AH 50
+
+// Контроль обмена по RS485 (запросы инвертора, на которые адаптер ответил)
+#define RS485_LINK_TIMEOUT_MS    30000    // нет обмена дольше: флаг rs485_ok = 0 (в MQTT)
+#define RS485_REBOOT_TIMEOUT_MS  60000   // нет обмена дольше: перезагрузка контроллера
+                                          // (только если обмен уже был после старта)
 
 // --- СТРУКТУРЫ ДАННЫХ ---
 
@@ -150,6 +158,10 @@ static TickType_t s_last_telemetry_tick = 0;  // последний кадр 0x3
 static bool s_seen_limits = false;
 static bool s_seen_telemetry = false;
 static bool s_can_fresh_logged = false;
+
+// Обмен по RS485 (пишет задача RS485, читают она же и MQTT)
+static volatile TickType_t s_last_rs485_tick = 0;
+static volatile bool s_rs485_seen = false;   // был хотя бы один обмен после загрузки
 
 // SOC/SOH с CAN: 0–100 (%) или 0–1000 (0.1%). В RS485 уходит один байт 0–100.
 static uint8_t scale_percent(uint16_t raw) {
@@ -275,7 +287,6 @@ void update_battery_from_can(const can_frame_t *frame) {
 
 // Копия состояния батареи. Возвращает true, если CAN-данные свежие.
 // Если данных ещё не было или они устарели (> CAN_DATA_TIMEOUT_MS), токи и флаги
-// обнуляются: инвертор не должен заряжать/разряжать по неактуальным лимитам.
 static bool battery_snapshot(BatteryState *out) {
     bool fresh = false;
     memset(out, 0, sizeof(*out));
@@ -295,6 +306,13 @@ static bool battery_snapshot(BatteryState *out) {
         out->status = 0;
     }
     return fresh;
+}
+
+// Сколько мс нет обмена по RS485: от последнего ответа инвертору, а если обмена ещё
+// не было, то от загрузки (30 с «льготы» после включения).
+static uint64_t rs485_silence_ms(void) {
+    TickType_t ref = s_rs485_seen ? s_last_rs485_tick : 0;
+    return (uint64_t)(TickType_t)(xTaskGetTickCount() - ref) * portTICK_PERIOD_MS;
 }
 
 void mcp2515_read_and_process() {
@@ -322,7 +340,7 @@ void mcp2515_read_and_process() {
     can_frame_t frame;
     frame.dlc = spi_rx_buf_dma[6] & 0x0F;
 
-    // Игнорируем короткие кадры без полных данных
+    // Игнорируем короткие кадры без полных данных/данные из 0x35C всё-павно получаем нормально
     if (frame.dlc < 6) {
         mcp2515_modify_reg(MCP_CANINTF, 0x01, 0x00);
         return;
@@ -488,7 +506,7 @@ void get_response_61H(char* output_buffer, size_t buf_size, const BatteryState* 
     // --- ДИНАМИЧЕСКОЕ ВЫЧИСЛЕНИЕ ЕМКОСТИ ---
     uint16_t total_capacity;
 
-    // Берем ток разряда по модулю
+    // Берем ток разряда по модулю/ Не совсем верно, но работает
     int16_t safe_dis_current = abs(state->max_dis_current);
 
     if (safe_dis_current > 0) {
@@ -568,10 +586,35 @@ void task_rs485_proxy(void *pvParameters) {
 //Подписка на Watchdog
     esp_task_wdt_add(NULL);
 
+    bool link_ok_logged = true;
+    TickType_t last_link_check = 0;
+
     while (1) {
 
 // Сброс таймера
         esp_task_wdt_reset();
+
+        // Контроль обмена с инвертором (раз в секунду)
+        TickType_t now_t = xTaskGetTickCount();
+        if ((TickType_t)(now_t - last_link_check) >= pdMS_TO_TICKS(1000)) {
+            last_link_check = now_t;
+            uint64_t silence_ms = rs485_silence_ms();
+            bool link_ok = silence_ms <= RS485_LINK_TIMEOUT_MS;
+            if (link_ok != link_ok_logged) {
+                link_ok_logged = link_ok;
+                if (link_ok) ESP_LOGI(TAG_RS485, "Обмен по RS485 восстановлен");
+                else ESP_LOGW(TAG_RS485, "Нет обмена по RS485 более %d с: rs485_ok = 0",
+                              RS485_LINK_TIMEOUT_MS / 1000);
+            }
+            // Перезагрузка только если обмен уже был
+            if (s_rs485_seen && silence_ms > RS485_REBOOT_TIMEOUT_MS) {
+                ESP_LOGE(TAG_RS485, "Нет обмена по RS485 более %d с: перезагрузка",
+                         RS485_REBOOT_TIMEOUT_MS / 1000);
+                vTaskDelay(pdMS_TO_TICKS(200));
+                esp_restart();
+            }
+        }
+
         uint8_t byte;
         int len = uart_read_bytes(SERIAL_PORT, &byte, 1, pdMS_TO_TICKS(10));
         if (len > 0) {
@@ -606,6 +649,8 @@ void task_rs485_proxy(void *pvParameters) {
 
                 if (handled) {
                     uart_write_bytes(SERIAL_PORT, tx_buf, strlen(tx_buf));
+                    s_last_rs485_tick = xTaskGetTickCount();
+                    s_rs485_seen = true;
 //                     ESP_LOGI(TAG_RS485, "TX: %s", tx_buf); // Log
                 }
                 rx_idx = 0;
@@ -630,6 +675,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        s_sta_has_ip = false;
 
         if (s_retry_num < WIFI_MAX_RETRY) {
             esp_wifi_connect();
@@ -645,6 +691,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
         ESP_LOGI(TAG_WIFI, "Wi-Fi подключен! IP адрес: " IPSTR, IP2STR(&event->ip_info.ip));
+        s_sta_has_ip = true;
         s_retry_num = 0;
         if (s_wifi_reconnect_timer) {
             esp_timer_stop(s_wifi_reconnect_timer);
@@ -745,6 +792,7 @@ static void publish_ha_discovery(esp_mqtt_client_handle_t client) {
             HA_DEVICE_DICT
         );
 
+        if (!s_mqtt_connected) break;   // связь пропала: дальше отправит новый CONNECTED
         esp_mqtt_client_publish(client, topic, payload, 0, 1, 1);
         esp_task_wdt_reset();
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -758,14 +806,17 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     switch ((esp_mqtt_event_id_t)event_id) {
         case MQTT_EVENT_CONNECTED:
             ESP_LOGI(TAG_MQTT, "MQTT Connected");
+            s_mqtt_connected = true;
             // Только флаг: publish + delay нельзя делать из MQTT event handler
             s_need_ha_discovery = true;
             break;
         case MQTT_EVENT_DISCONNECTED:
             ESP_LOGW(TAG_MQTT, "MQTT Disconnected");
+            s_mqtt_connected = false;
             break;
         case MQTT_EVENT_ERROR:
             ESP_LOGE(TAG_MQTT, "MQTT Error");
+            s_mqtt_connected = false;
             break;
         default:
             break;
@@ -775,10 +826,22 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 void task_mqtt_publisher(void *pvParameters) {
     ESP_LOGI(TAG_MQTT, "MQTT Task Started");
 
+    // Подписка на Watchdog до ожидания сети, чтобы ожидание не считалось зависанием
+    esp_task_wdt_add(NULL);
+
+    // Пока у STA нет IP, MQTT не запускаем: попытки подключения без сети блокируют клиент
+    while (!s_sta_has_ip) {
+        esp_task_wdt_reset();
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+
     esp_mqtt_client_config_t mqtt_cfg = {
         .broker.address.uri = MQTT_BROKER_URI,
         .credentials.username = MQTT_USER,
-        .credentials.authentication.password = MQTT_PASS
+        .credentials.authentication.password = MQTT_PASS,
+        // Блокирующее подключение должно быть заметно короче таймаута Task WDT (10 с)
+        .network.timeout_ms = 4000,
+        .network.reconnect_timeout_ms = 5000
     };
 
     esp_mqtt_client_handle_t client = esp_mqtt_client_init(&mqtt_cfg);
@@ -787,9 +850,6 @@ void task_mqtt_publisher(void *pvParameters) {
 
     char json_payload[512];
     BatteryState local_bat;
-//Подписка на Watchdog
-    esp_task_wdt_add(NULL);
-
     TickType_t last_pub = 0;
 
     while (1) {
@@ -805,6 +865,7 @@ void task_mqtt_publisher(void *pvParameters) {
             last_pub = now;
 
             bool can_ok = battery_snapshot(&local_bat);
+            bool rs485_ok = rs485_silence_ms() <= RS485_LINK_TIMEOUT_MS;
 
             snprintf(json_payload, sizeof(json_payload),
                 "{"
@@ -819,7 +880,8 @@ void task_mqtt_publisher(void *pvParameters) {
                 "\"lim_dis_v\":%.2f,"
                 "\"max_chg_a\":%.1f,"
                 "\"max_dis_a\":%.1f,"
-                "\"can_ok\":%d"
+                "\"can_ok\":%d,"
+                "\"rs485_ok\":%d"
                 "}",
                 local_bat.voltage / 100.0,
                 -(local_bat.current / 10.0),
@@ -832,10 +894,15 @@ void task_mqtt_publisher(void *pvParameters) {
                 local_bat.discharge_vol_limit / 1000.0,
                 local_bat.max_chg_current / 10.0,
                 abs(local_bat.max_dis_current) / 10.0,
-                can_ok ? 1 : 0
+                can_ok ? 1 : 0,
+                rs485_ok ? 1 : 0
             );
 
-            esp_mqtt_client_publish(client, MQTT_TOPIC, json_payload, 0, 0, 0);
+            // publish берёт мьютекс клиента, который занят на время блокирующего connect:
+            // без брокера вызов подвесил бы задачу и сработал бы Task WDT
+            if (s_mqtt_connected) {
+                esp_mqtt_client_publish(client, MQTT_TOPIC, json_payload, 0, 0, 0);
+            }
         }
 
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -887,5 +954,5 @@ void app_main() {
 
     // Фоновая инициализация сетевой инфраструктуры
     wifi_init_sta();
-    xTaskCreatePinnedToCore(task_mqtt_publisher, "MQTT_TASK", 6144, NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCore(task_mqtt_publisher, "MQTT_TASK", 6144, NULL, 2, NULL, tskNO_AFFINITY );
 }
