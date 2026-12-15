@@ -932,7 +932,7 @@ void app_main() {
     bat.discharge_vol_limit = 45000;
     // Безопасные значения до первого валидного CAN-кадра: токи 0
     bat.max_chg_current = 0;
-    bat.max_dis_current = 0;
+    //bat.max_dis_current = 0;
     bat.status = 0;
 
     bat.temp_cell_max_module = 0;
