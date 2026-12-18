@@ -35,6 +35,10 @@ static const char *TAG_MQTT = "MQTT_PUB";
 #define MQTT_USER "user" // Оставьте пустым, если авторизация не нужна
 #define MQTT_PASS "passwd"
 
+// Топики для удалённой перезагрузки
+#define MQTT_TOPIC_REBOOT_SET   "solar/battery/reboot/set"    // команда из HA: "ON"
+#define MQTT_TOPIC_REBOOT_STATE "solar/battery/reboot/state"  // состояние: "OFF"
+
 // Настройки Home Assistant Discovery
 #define HA_DISCOVERY_PREFIX "homeassistant"
 #define HA_NODE_ID "solar_battery"
@@ -46,6 +50,7 @@ static volatile bool s_sta_has_ip = false;     // у STA есть IP (сеть �
 static volatile bool s_mqtt_connected = false; // MQTT-клиент подключен к брокеру
 static esp_timer_handle_t s_wifi_reconnect_timer;
 static volatile bool s_need_ha_discovery = false;
+static volatile bool s_reboot_requested = false; // получена команда "ON" на топик reboot
 
 // --- НАСТРОЙКИ ОБОРУДОВАНИЯ ---
 
@@ -797,22 +802,66 @@ static void publish_ha_discovery(esp_mqtt_client_handle_t client) {
         esp_task_wdt_reset();
         vTaskDelay(pdMS_TO_TICKS(50));
     }
+
+    // --- HA switch для перезагрузки конвертера ---
+    if (s_mqtt_connected) {
+        snprintf(topic, sizeof(topic), "%s/switch/%s/reboot/config",
+                 HA_DISCOVERY_PREFIX, HA_NODE_ID);
+        snprintf(payload, sizeof(payload),
+            "{"
+            "\"name\":\"Reboot\","
+            "\"command_topic\":\"%s\","
+            "\"state_topic\":\"%s\","
+            "\"payload_on\":\"ON\","
+            "\"payload_off\":\"OFF\","
+            "\"optimistic\":true,"
+            "\"icon\":\"mdi:restart\","
+            "\"unique_id\":\"%s_reboot\","
+            "%s"
+            "}",
+            MQTT_TOPIC_REBOOT_SET,
+            MQTT_TOPIC_REBOOT_STATE,
+            HA_NODE_ID,
+            HA_DEVICE_DICT
+        );
+        esp_mqtt_client_publish(client, topic, payload, 0, 1, 1);
+        esp_task_wdt_reset();
+        vTaskDelay(pdMS_TO_TICKS(50));
+
+        // Сбросить состояние switch в OFF после загрузки/переподключения
+        esp_mqtt_client_publish(client, MQTT_TOPIC_REBOOT_STATE, "OFF", 0, 0, 1);
+    }
     ESP_LOGI(TAG_MQTT, "HA Discovery messages published!");
 }
 
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data) {
     (void)handler_args;
     (void)base;
+    esp_mqtt_event_handle_t event = event_data;
     switch ((esp_mqtt_event_id_t)event_id) {
         case MQTT_EVENT_CONNECTED:
             ESP_LOGI(TAG_MQTT, "MQTT Connected");
             s_mqtt_connected = true;
             // Только флаг: publish + delay нельзя делать из MQTT event handler
             s_need_ha_discovery = true;
+            // Подписка на топик перезагрузки
+            esp_mqtt_client_subscribe(event->client, MQTT_TOPIC_REBOOT_SET, 1);
+            ESP_LOGI(TAG_MQTT, "Subscribed to %s", MQTT_TOPIC_REBOOT_SET);
             break;
         case MQTT_EVENT_DISCONNECTED:
             ESP_LOGW(TAG_MQTT, "MQTT Disconnected");
             s_mqtt_connected = false;
+            break;
+        case MQTT_EVENT_DATA:
+            // Проверяем, что пришло именно на топик перезагрузки
+            if (event->topic_len == (int)strlen(MQTT_TOPIC_REBOOT_SET) &&
+                memcmp(event->topic, MQTT_TOPIC_REBOOT_SET, event->topic_len) == 0) {
+                // HA присылает "ON" (иногда с \n); сверяем первые 2 байта
+                if (event->data_len >= 2 && memcmp(event->data, "ON", 2) == 0) {
+                    ESP_LOGW(TAG_MQTT, "Получена команда перезагрузки по MQTT");
+                    s_reboot_requested = true;
+                }
+            }
             break;
         case MQTT_EVENT_ERROR:
             ESP_LOGE(TAG_MQTT, "MQTT Error");
@@ -854,6 +903,17 @@ void task_mqtt_publisher(void *pvParameters) {
 
     while (1) {
         esp_task_wdt_reset();
+
+        // Обработка запроса на перезагрузку (из MQTT event handler приходит только флаг)
+        if (s_reboot_requested) {
+            s_reboot_requested = false;
+            ESP_LOGW(TAG_MQTT, "Перезагрузка по команде из MQTT...");
+            if (s_mqtt_connected) {
+                esp_mqtt_client_publish(client, MQTT_TOPIC_REBOOT_STATE, "OFF", 0, 1, 1);
+            }
+            vTaskDelay(pdMS_TO_TICKS(500));
+            esp_restart();
+        }
 
         if (s_need_ha_discovery) {
             s_need_ha_discovery = false;
