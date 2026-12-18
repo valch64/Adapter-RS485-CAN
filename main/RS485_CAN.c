@@ -26,14 +26,14 @@ static const char *TAG_WIFI = "WIFI_STA";
 static const char *TAG_MQTT = "MQTT_PUB";
 
 // --- НАСТРОЙКИ WI-FI И MQTT ---
-#define WIFI_SSID      "SSID"
-#define WIFI_PASS      "PASS"
+#define WIFI_SSID      "ssid"
+#define WIFI_PASS      "passwd"
 #define WIFI_MAX_RETRY 10
 
 #define MQTT_BROKER_URI "mqtt://192.168.1.100:1883"
 #define MQTT_TOPIC "solar/battery/state"
-#define MQTT_USER "" // Оставьте пустым, если авторизация не нужна
-#define MQTT_PASS ""
+#define MQTT_USER "user" // Оставьте пустым, если авторизация не нужна
+#define MQTT_PASS "passwd"
 
 // Настройки Home Assistant Discovery
 #define HA_DISCOVERY_PREFIX "homeassistant"
@@ -42,8 +42,8 @@ static const char *TAG_MQTT = "MQTT_PUB";
 #define HA_DEVICE_DICT "\"device\":{\"identifiers\":[\"esp32_solar_bat\"],\"name\":\"Solar Battery\",\"manufacturer\":\"ESP32 Proxy\"}"
 
 static int s_retry_num = 0;
-static volatile bool s_sta_has_ip = false;
-static volatile bool s_mqtt_connected = false;
+static volatile bool s_sta_has_ip = false;     // у STA есть IP (сеть доступна)
+static volatile bool s_mqtt_connected = false; // MQTT-клиент подключен к брокеру
 static esp_timer_handle_t s_wifi_reconnect_timer;
 static volatile bool s_need_ha_discovery = false;
 
@@ -95,8 +95,6 @@ static volatile bool s_need_ha_discovery = false;
 
 // Контроль обмена по RS485 (запросы инвертора, на которые адаптер ответил)
 #define RS485_LINK_TIMEOUT_MS    30000    // нет обмена дольше: флаг rs485_ok = 0 (в MQTT)
-#define RS485_REBOOT_TIMEOUT_MS  60000   // нет обмена дольше: перезагрузка контроллера
-                                          // (только если обмен уже был после старта)
 
 // --- СТРУКТУРЫ ДАННЫХ ---
 
@@ -287,6 +285,7 @@ void update_battery_from_can(const can_frame_t *frame) {
 
 // Копия состояния батареи. Возвращает true, если CAN-данные свежие.
 // Если данных ещё не было или они устарели (> CAN_DATA_TIMEOUT_MS), токи и флаги
+// обнуляются: инвертор не должен заряжать/разряжать по неактуальным лимитам.
 static bool battery_snapshot(BatteryState *out) {
     bool fresh = false;
     memset(out, 0, sizeof(*out));
@@ -340,7 +339,7 @@ void mcp2515_read_and_process() {
     can_frame_t frame;
     frame.dlc = spi_rx_buf_dma[6] & 0x0F;
 
-    // Игнорируем короткие кадры без полных данных/данные из 0x35C всё-равно получаем нормально
+    // Игнорируем короткие кадры без полных данных
     if (frame.dlc < 6) {
         mcp2515_modify_reg(MCP_CANINTF, 0x01, 0x00);
         return;
@@ -506,7 +505,7 @@ void get_response_61H(char* output_buffer, size_t buf_size, const BatteryState* 
     // --- ДИНАМИЧЕСКОЕ ВЫЧИСЛЕНИЕ ЕМКОСТИ ---
     uint16_t total_capacity;
 
-    // Берем ток разряда по модулю/ Не совсем верно, но работает
+    // Берем ток разряда по модулю
     int16_t safe_dis_current = abs(state->max_dis_current);
 
     if (safe_dis_current > 0) {
@@ -606,13 +605,6 @@ void task_rs485_proxy(void *pvParameters) {
                 else ESP_LOGW(TAG_RS485, "Нет обмена по RS485 более %d с: rs485_ok = 0",
                               RS485_LINK_TIMEOUT_MS / 1000);
             }
-            // Перезагрузка только если обмен уже был
-            if (s_rs485_seen && silence_ms > RS485_REBOOT_TIMEOUT_MS) {
-                ESP_LOGE(TAG_RS485, "Нет обмена по RS485 более %d с: перезагрузка",
-                         RS485_REBOOT_TIMEOUT_MS / 1000);
-                vTaskDelay(pdMS_TO_TICKS(200));
-                esp_restart();
-            }
         }
 
         uint8_t byte;
@@ -627,6 +619,14 @@ void task_rs485_proxy(void *pvParameters) {
 
                 // Минимальный кадр: ~VER ADR CID1 CID2 (9 байт до CID2 включительно)
                 if (rx_idx < 9) {
+                    rx_idx = 0;
+                    continue;
+                }
+
+                // --- ПРОВЕРКА ADR ЗАПРОСА ---
+                // В реальном логе инвертор опрашивает ADR=02, 12, 22, 32, 42,
+                // а батарея отвечает только на свой (в single-pack режиме — "02").
+                if (rx_buf[3] != ADR[0] || rx_buf[4] != ADR[1]) {
                     rx_idx = 0;
                     continue;
                 }
@@ -929,7 +929,7 @@ void app_main() {
     bat.voltage = 4800; // 48.00V
     bat.soc = 50;
     bat.charge_vol_limit = 52000;
-    bat.discharge_vol_limit = 45000;
+    bat.discharge_vol_limit = 46000;
     // Безопасные значения до первого валидного CAN-кадра: токи 0
     bat.max_chg_current = 0;
     //bat.max_dis_current = 0;
